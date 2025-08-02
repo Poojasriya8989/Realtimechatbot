@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-Time Chat Application</title>
+    <!-- Tailwind CSS for modern and responsive styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Use Inter font for a clean look -->
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f1f5f9;
+        }
+        /* Custom scrollbar styling for the chat box */
+        #chat-messages::-webkit-scrollbar {
+            width: 8px;
+        }
+        #chat-messages::-webkit-scrollbar-track {
+            background: #e2e8f0;
+            border-radius: 10px;
+        }
+        #chat-messages::-webkit-scrollbar-thumb {
+            background: #cbd5e1;
+            border-radius: 10px;
+        }
+    </style>
+
+    <!-- Firebase SDKs for real-time database functionality -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, onSnapshot, addDoc, serverTimestamp, query } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables to be used throughout the script
+        let app;
+        let db;
+        let auth;
+        let userId;
+        // A unique ID to identify messages from our chat bot
+        const botUserId = 'chat-bot-id-12345';
+        let isBotTyping = false;
+        let lastMessageId = null;
+
+        // The user ID display element
+        const userIdDisplay = document.getElementById('user-id-display');
+        const chatMessages = document.getElementById('chat-messages');
+        const messageForm = document.getElementById('message-form');
+        const messageInput = document.getElementById('message-input');
+        const loadingIndicator = document.getElementById('loading-indicator');
+        const chatContainer = document.getElementById('chat-container');
+        const botTypingIndicator = document.getElementById('bot-typing-indicator');
+
+        // Function to initialize Firebase and authenticate the user
+        async function initializeFirebase() {
+            try {
+                // Get the app and firebase config from the global variables provided by the environment
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+                const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+                // Check if Firebase config is valid
+                if (Object.keys(firebaseConfig).length === 0) {
+                    throw new Error("Firebase config not available.");
+                }
+
+                // Initialize Firebase app
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Authenticate the user
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                
+                // Set up auth state change listener to get the user ID
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        userIdDisplay.textContent = `Your User ID: ${userId}`;
+                        // Once authenticated, hide loading and show chat
+                        loadingIndicator.classList.add('hidden');
+                        chatContainer.classList.remove('hidden');
+                        // Start listening for chat messages
+                        listenForMessages();
+                    } else {
+                        // Handle no user signed in
+                        console.error("No user is signed in.");
+                        loadingIndicator.classList.add('hidden');
+                        // Show an error or a sign-in message
+                        chatMessages.innerHTML = '<div class="text-center text-gray-500">Failed to authenticate. Please reload.</div>';
+                    }
+                });
+
+            } catch (error) {
+                console.error("Error initializing Firebase:", error);
+                loadingIndicator.classList.add('hidden');
+                chatMessages.innerHTML = `<div class="text-center text-red-500">Error: ${error.message}</div>`;
+            }
+        }
+
+        // Function to generate a reply using the Gemini API
+        async function generateAndSendReply(userMessage) {
+            // Show the bot typing indicator
+            botTypingIndicator.classList.remove('hidden');
+
+            try {
+                const prompt = `You are a helpful chat assistant. Respond to the following user message: "${userMessage}"`;
+                const chatHistory = [{ role: "user", parts: [{ text: prompt }] }];
+                const payload = { contents: chatHistory };
+                const apiKey = ""
+                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+
+                let response;
+                let retries = 0;
+                const maxRetries = 3;
+                let delay = 1000; // 1 second
+
+                // Implement exponential backoff for API calls
+                while (retries < maxRetries) {
+                    try {
+                        response = await fetch(apiUrl, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+
+                        if (response.ok) {
+                            break; // Success, exit loop
+                        } else if (response.status === 429) {
+                            // Too many requests, retry with a delay
+                            retries++;
+                            await new Promise(res => setTimeout(res, delay));
+                            delay *= 2; // Double the delay
+                        } else {
+                            throw new Error(`API returned status code ${response.status}`);
+                        }
+                    } catch (fetchError) {
+                        console.error("Fetch error:", fetchError);
+                        throw fetchError;
+                    }
+                }
+
+                if (!response || !response.ok) {
+                    throw new Error("Failed to get a response from the API after multiple retries.");
+                }
+
+                const result = await response.json();
+
+                const botReply = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                if (botReply) {
+                    // Send the bot's reply to Firestore
+                    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                    const collectionPath = `artifacts/${appId}/public/data/chat_messages`;
+                    await addDoc(collection(db, collectionPath), {
+                        userId: botUserId,
+                        text: botReply,
+                        timestamp: serverTimestamp()
+                    });
+                } else {
+                    console.error("API response did not contain a valid reply.");
+                }
+            } catch (error) {
+                console.error("Error generating or sending bot reply:", error);
+            } finally {
+                // Hide the bot typing indicator
+                botTypingIndicator.classList.add('hidden');
+            }
+        }
+
+        // Function to listen for real-time chat messages
+        function listenForMessages() {
+            try {
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                const collectionPath = `artifacts/${appId}/public/data/chat_messages`;
+                const q = query(collection(db, collectionPath));
+                
+                onSnapshot(q, (snapshot) => {
+                    // Clear the chat display area
+                    chatMessages.innerHTML = '';
+                    const messages = [];
+                    snapshot.forEach((doc) => {
+                        messages.push({ id: doc.id, ...doc.data() });
+                    });
+                    
+                    // Sort messages by timestamp in ascending order
+                    messages.sort((a, b) => (a.timestamp && b.timestamp) ? a.timestamp.toDate() - b.timestamp.toDate() : 0);
+                    
+                    messages.forEach(msg => {
+                        renderMessage(msg);
+                    });
+                    
+                    // Check for new message to trigger a bot reply
+                    const lastMessage = messages[messages.length - 1];
+                    if (lastMessage && lastMessage.id !== lastMessageId && lastMessage.userId !== botUserId) {
+                        lastMessageId = lastMessage.id;
+                        // Trigger the bot reply
+                        generateAndSendReply(lastMessage.text);
+                    }
+
+                    // Scroll to the bottom of the chat window
+                    chatMessages.scrollTop = chatMessages.scrollHeight;
+                }, (error) => {
+                    console.error("Error listening to chat messages:", error);
+                    chatMessages.innerHTML = `<div class="text-center text-red-500">Error loading messages.</div>`;
+                });
+            } catch (error) {
+                console.error("Error setting up message listener:", error);
+            }
+        }
+
+        // Function to render a single message to the UI
+        function renderMessage(message) {
+            const isSentByCurrentUser = message.userId === userId;
+            const isSentByBot = message.userId === botUserId;
+
+            const messageElement = document.createElement('div');
+            messageElement.classList.add('flex', 'mb-4');
+            // Align message based on who sent it
+            if (isSentByCurrentUser) {
+                messageElement.classList.add('justify-end');
+            } else {
+                messageElement.classList.add('justify-start');
+            }
+
+            const messageBubble = document.createElement('div');
+            messageBubble.classList.add(
+                'rounded-2xl', 'p-3', 'max-w-xs', 'md:max-w-md', 'shadow-md', 'break-words'
+            );
+
+            // Correctly add classes individually based on sender
+            if (isSentByCurrentUser) {
+                messageBubble.classList.add('bg-blue-600', 'text-white');
+            } else if (isSentByBot) {
+                // Distinct styling for the bot's messages
+                messageBubble.classList.add('bg-gray-700', 'text-white');
+            } else {
+                messageBubble.classList.add('bg-gray-200', 'text-gray-800');
+            }
+
+            const sender = document.createElement('p');
+            sender.classList.add('font-bold', 'text-xs', 'mb-1');
+            // Correctly add classes individually based on sender
+            if (isSentByCurrentUser) {
+                sender.classList.add('text-blue-200');
+            } else if (isSentByBot) {
+                sender.classList.add('text-gray-400');
+            } else {
+                sender.classList.add('text-gray-600');
+            }
+            
+            sender.textContent = isSentByCurrentUser ? 'You' : isSentByBot ? 'AI Bot' : `User: ${message.userId}`;
+            
+            const messageText = document.createElement('p');
+            messageText.classList.add('text-sm');
+            messageText.textContent = message.text;
+
+            // Append elements to the message bubble
+            messageBubble.appendChild(sender);
+            messageBubble.appendChild(messageText);
+
+            messageElement.appendChild(messageBubble);
+            chatMessages.appendChild(messageElement);
+        }
+
+        // Event listener for the message form submission
+        messageForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const messageText = messageInput.value.trim();
+
+            if (messageText && userId) {
+                try {
+                    // Path to the messages collection
+                    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                    const collectionPath = `artifacts/${appId}/public/data/chat_messages`;
+                    // Add the new message to Firestore
+                    await addDoc(collection(db, collectionPath), {
+                        userId: userId,
+                        text: messageText,
+                        timestamp: serverTimestamp()
+                    });
+                    // Clear the input field
+                    messageInput.value = '';
+                } catch (error) {
+                    console.error("Error sending message:", error);
+                    // Provide feedback to the user
+                    const errorMessageElement = document.createElement('div');
+                    errorMessageElement.textContent = "Failed to send message.";
+                    errorMessageElement.classList.add('text-red-500', 'text-center', 'mt-4');
+                    chatMessages.appendChild(errorMessageElement);
+                }
+            }
+        });
+
+        // Initialize the app when the DOM is ready
+        document.addEventListener('DOMContentLoaded', initializeFirebase);
+    </script>
+</head>
+<body class="flex flex-col items-center justify-center min-h-screen">
+
+    <!-- Loading Indicator -->
+    <div id="loading-indicator" class="flex flex-col items-center justify-center p-8">
+        <svg class="animate-spin h-10 w-10 text-blue-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+        </svg>
+        <p class="mt-4 text-lg text-gray-600">Connecting to chat...</p>
+    </div>
+
+    <!-- Main Chat Container -->
+    <div id="chat-container" class="hidden flex flex-col w-full max-w-xl bg-white rounded-2xl shadow-xl overflow-hidden h-[90vh] md:h-[80vh] p-4 m-4">
+        <!-- Chat Header -->
+        <header class="pb-4 border-b-2 border-gray-200">
+            <h1 class="text-2xl font-bold text-gray-900 text-center">Real-Time Chat with AI</h1>
+            <p id="user-id-display" class="text-sm text-gray-500 text-center mt-1">Your User ID: </p>
+        </header>
+
+        <!-- Message Display Area -->
+        <div id="chat-messages" class="flex-grow p-4 overflow-y-auto">
+            <!-- Messages will be dynamically added here -->
+            <div id="bot-typing-indicator" class="flex justify-start mb-4 hidden">
+                <div class="rounded-2xl p-3 max-w-xs md:max-w-md shadow-md break-words bg-gray-700 text-white">
+                    <p class="font-bold text-xs mb-1 text-gray-400">AI Bot</p>
+                    <p class="text-sm">AI Bot is typing...</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Message Input Form -->
+        <form id="message-form" class="flex p-4 border-t-2 border-gray-200">
+            <input type="text" id="message-input" placeholder="Type a message..." class="flex-grow rounded-full px-4 py-2 bg-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all">
+            <button type="submit" class="ml-2 bg-blue-600 text-white rounded-full p-2 px-4 shadow-md hover:bg-blue-700 transition-colors">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14M12 5l7 7-7 7" />
+                </svg>
+            </button>
+        </form>
+    </div>
+</body>
+</html>
